@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>电影推荐 · MovieLens 混合推荐</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">▶</span>
+      <div>
+        <h1>电影推荐引擎</h1>
+        <p>MF + ItemCF + 内容相似 + 热度融合 · MovieLens ml-latest-small</p>
+      </div>
+    </div>
+    <div class="status" id="status">连接中…</div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>为你精选</h2>
+        <div class="controls">
+          <label>用户 ID
+            <input id="userId" type="number" min="1" max="610" value="1" />
+          </label>
+          <button id="randomUser" class="ghost" type="button">随机用户</button>
+          <label>数量 <span id="kValue">10</span>
+            <input id="topK" type="range" min="5" max="30" step="1" value="10" />
+          </label>
+          <div class="pills" id="strategyPills">
+            <button class="pill active" data-strategy="hybrid" type="button">混合</button>
+            <button class="pill" data-strategy="mf" type="button">矩阵分解</button>
+            <button class="pill" data-strategy="item_cf" type="button">ItemCF</button>
+            <button class="pill" data-strategy="content" type="button">内容</button>
+            <button class="pill" data-strategy="popularity" type="button">热门</button>
+          </div>
+        </div>
+      </div>
+      <div class="meta" id="userMeta"></div>
+      <div class="grid" id="recGrid"><p class="empty">加载中…</p></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>相似电影</h2>
+        <div class="controls">
+          <input id="movieSearch" class="search" list="movieList" placeholder="搜索电影标题，如 Toy Story" />
+          <datalist id="movieList"></datalist>
+          <div class="pills" id="simPills">
+            <button class="pill active" data-mode="content" type="button">内容相似</button>
+            <button class="pill" data-mode="cf" type="button">共现相似</button>
+          </div>
+        </div>
+      </div>
+      <div class="meta" id="simMeta"></div>
+      <div class="grid" id="simGrid"><p class="empty">输入电影标题查看相似片单</p></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>数据: GroupLens MovieLens ml-latest-small (100,836 ratings / 610 users)</span>
+    <a href="/docs" target="_blank">API 文档</a>
+    <a href="/api/metrics" target="_blank">离线评估指标</a>
+  </footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

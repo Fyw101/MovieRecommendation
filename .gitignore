@@ -1,0 +1,28 @@
+# --- data & artifacts (数据集与训练产物不入库) ---
+data/raw/
+data/*.zip
+artifacts/
+*.joblib
+metrics.json
+
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# --- tooling ---
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+
+# --- editor / os ---
+.vscode/
+.idea/
+.DS_Store
+*.log

@@ -1,0 +1,17 @@
+# 本地验证环境: Python 3.12.4 (conda)，下列为经过实际运行的最低版本
+numpy>=1.26,<3
+pandas>=2.2
+scipy>=1.13
+scikit-learn>=1.4
+joblib>=1.4
+fastapi>=0.110
+uvicorn>=0.30
+pydantic>=2.7
+certifi>=2024.2.2
+
+# 分析 notebook
+matplotlib>=3.8
+
+# 测试
+pytest>=7.4
+httpx>=0.27
