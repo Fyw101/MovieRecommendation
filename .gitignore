@@ -1,6 +1,10 @@
 # --- data & artifacts (数据集与训练产物不入库) ---
 data/raw/
 data/*.zip
+data/app.db
+data/*.db
+data/*.db-wal
+data/*.db-shm
 artifacts/
 *.joblib
 metrics.json

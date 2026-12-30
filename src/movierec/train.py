@@ -146,6 +146,24 @@ def tune_weights(engine, test, settings: Settings, candidates=WEIGHT_CANDIDATES)
     return {"candidates": rows, "best": {k: best[k] for k in ("mf", "item_cf", "content", "popularity")}}
 
 
+def build_prior(settings: Settings, artifact_dir: Path):
+    """构建「人群 -> 类型偏好」先验表（需要 ml-1m，缺失则跳过并优雅降级）。"""
+    from .demographics import DemographicPrior
+
+    cache = artifact_dir / "demographics.json"
+    prior = DemographicPrior.from_ml1m(settings.ml1m_dir)
+    if prior is None:
+        cached = DemographicPrior.load(cache)
+        if cached:
+            print(f"      复用缓存先验表 {cache}（未找到 ml-1m 原始数据）")
+            return cached
+        print("      未找到 ml-1m，跳过人群先验（新用户仍可用片单/类型偏好）")
+        return None
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    prior.save(cache)
+    return prior
+
+
 def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # Windows 控制台默认 GBK，中文理由会乱码
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -193,8 +211,9 @@ def main(argv=None) -> int:
     print(pd.DataFrame(report["ranking"]).T[["precision", "recall", "ndcg", "map", "coverage"]])
     print(pd.DataFrame(report["rating"]).T[["rmse", "mae"]])
 
-    print(f"[4/4] 保存产物 -> {args.artifact_dir}")
+    print("[4/4] 保存产物 -> {dir}".format(dir=args.artifact_dir))
     args.artifact_dir.mkdir(parents=True, exist_ok=True)
+    prior = build_prior(settings, args.artifact_dir)
     joblib.dump(engine, args.artifact_dir / DEFAULTS.model_file, compress=3)
     payload = {
         "dataset": dataset.stats(),
@@ -206,6 +225,16 @@ def main(argv=None) -> int:
                             "content": settings.weight_content,
                             "popularity": settings.weight_popularity}},
         "tune": tune_report,
+        "demographic_prior": (
+            None
+            if prior is None
+            else {
+                "source": prior.source,
+                "cells": len(prior.cells),
+                "genres": len(prior.genres),
+                "ml1m_users": int(prior.support.get(("all",), 0)),
+            }
+        ),
         "runtime_seconds": round(time.time() - t0, 2),
         **report,
     }

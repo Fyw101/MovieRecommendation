@@ -7,6 +7,7 @@ import re
 import numpy as np
 import pandas as pd
 
+from .catalog import ExtendedCatalog
 from .collaborative import BaselinePredictor, BiasedMF, ItemCF
 from .config import Settings
 from .content import ContentModel
@@ -24,6 +25,31 @@ def _zscore(x: np.ndarray, mask: np.ndarray) -> np.ndarray:
     if std <= 1e-9:
         return np.zeros_like(x, dtype=np.float64)
     return (x - float(vals.mean())) / std
+
+
+def apply_cold_start_quota(
+    chosen: np.ndarray, blended: np.ndarray, pool: np.ndarray, slots: int, n_base: int
+) -> np.ndarray:
+    """新片保量：保证自定义/零交互电影至少占 slots 个展示位，从榜尾挤掉普通结果。
+
+    用「槽位」而不是「加分」：z-score 空间里把一条只有 1/4 路有信号的分数抬进前列需要
+    加 2σ 左右，既不可解释也会挤掉真正相关的结果；配额是工业界对新内容更常用的做法。
+    """
+    chosen = list(int(x) for x in chosen)
+    if slots <= 0 or n_base <= 0:
+        return np.asarray(chosen, dtype=np.int64)
+    already = sum(1 for pos in chosen if pos >= n_base)
+    need = min(slots, len(chosen)) - already
+    if need <= 0:
+        return np.asarray(chosen, dtype=np.int64)
+    selected = set(chosen)
+    candidates = [int(p) for p in pool if p >= n_base and int(p) not in selected]
+    if not candidates:
+        return np.asarray(chosen, dtype=np.int64)
+    candidates.sort(key=lambda p: -float(blended[p]))
+    fillers = candidates[:need]
+    keep = [p for p in chosen if p < n_base][: len(chosen) - len(fillers)]
+    return np.asarray(keep + fillers, dtype=np.int64)
 
 
 class RecommenderEngine:
@@ -57,6 +83,41 @@ class RecommenderEngine:
                  "year": None, "genres": [], "imdb_id": None},
             )
         self.popularity = baseline.bi.copy()
+        self.genre_pos = {
+            g: i
+            for i, g in enumerate(
+                sorted({g for info in self.movie_lookup.values() for g in info["genres"]})
+            )
+        }
+        self.genre_matrix = self._build_genre_matrix()
+        self.catalog = ExtendedCatalog(self)
+
+    def _build_genre_matrix(self) -> np.ndarray:
+        """(内置物品 × 类型) 指示矩阵，供人群先验直接打分。"""
+        matrix = np.zeros((self.dataset.n_items, max(1, len(self.genre_pos))), dtype=np.float32)
+        for pos, mid in enumerate(self.dataset.item_ids):
+            info = self.movie_lookup.get(int(mid))
+            if not info:
+                continue
+            for g in info["genres"]:
+                col = self.genre_pos.get(g)
+                if col is not None:
+                    matrix[pos, col] = 1.0
+        return matrix
+
+    # ------------------------------------------------------------ 统一位置空间
+    def resolve_id(self, position: int) -> int:
+        return self.catalog.movie_id(int(position))
+
+    def resolve_info(self, position: int) -> dict | None:
+        return self.catalog.info(int(position))
+
+    def _stats_for(self, position: int) -> dict:
+        if position >= self.catalog.n_base:
+            return {"rating_count": 0, "mean_rating": None, "cold_start": True}
+        stats = self._popularity_stats(int(position))
+        stats["cold_start"] = False
+        return stats
 
     # ---------------------------------------------------------------- 基础设施
     def _item_stats(self, dataset: Dataset, ratings: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -138,18 +199,28 @@ class RecommenderEngine:
         return table[strategy]
 
     def rank(
-        self, user_id: int, k: int = 10, strategy: str = "hybrid", exclude_seen: bool = True
+        self,
+        user_id: int,
+        k: int = 10,
+        strategy: str = "hybrid",
+        exclude_seen: bool = True,
+        cold_start_slots: int = 0,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
-        """返回候选 item 索引、融合分、以及各分量标准化后的分数。"""
+        """返回候选 item 索引、融合分、以及各分量标准化后的分数。
+
+        cold_start_slots 是产品层的新片保量曝光位，0 表示完全按模型分数排序。
+        """
         user = self.user_idx(user_id)
         if user is None:
             raise KeyError(f"user {user_id} 不在训练集中")
+        n_total = self.catalog.n_total
         comps = self.component_scores(user)
+        comps = self.catalog.extend(comps, self.mf.P[user] if self.mf is not None else None)
         seen = self.train_by_user[user]["items"] if exclude_seen else np.array([], dtype=np.int64)
-        mask = np.ones(self.dataset.n_items, dtype=bool)
+        mask = np.ones(n_total, dtype=bool)
         mask[seen] = False
         weights = self.weights_for(strategy)
-        blended = np.zeros(self.dataset.n_items, dtype=np.float64)
+        blended = np.zeros(n_total, dtype=np.float64)
         normalized: dict[str, np.ndarray] = {}
         for name, w in weights.items():
             raw = comps.get(name)
@@ -160,44 +231,64 @@ class RecommenderEngine:
             blended += w * z
         # 冷启动：没有任何历史时 blend 会退化成热度榜，这里显式兜底
         if not np.any(blended[mask]):
-            blended = _zscore(self.popularity, mask)
+            blended = _zscore(self.catalog.full_scores(self.popularity), mask)
         idx = np.flatnonzero(mask)
         if idx.size == 0:
             return idx, np.array([]), normalized
         take = min(k, idx.size)
         top = np.argpartition(-blended[idx], take - 1)[:take]
         top = top[np.argsort(-blended[idx][top])]
-        return idx[top], blended[idx][top], normalized
+        chosen = apply_cold_start_quota(
+            idx[top], blended, idx, int(cold_start_slots), self.catalog.n_base
+        )
+        order = np.argsort(-blended[chosen], kind="stable")
+        chosen = chosen[order]
+        return chosen, blended[chosen], normalized
 
     # ---------------------------------------------------------------- 对外 API
     def recommend(
-        self, user_id: int, k: int = 10, strategy: str = "hybrid", exclude_seen: bool = True
+        self,
+        user_id: int,
+        k: int = 10,
+        strategy: str = "hybrid",
+        exclude_seen: bool = True,
+        cold_start_slots: int = 0,
     ) -> list[dict]:
-        idx, scores, _ = self.rank(user_id, k=k, strategy=strategy, exclude_seen=exclude_seen)
+        idx, scores, _ = self.rank(
+            user_id, k=k, strategy=strategy, exclude_seen=exclude_seen,
+            cold_start_slots=cold_start_slots,
+        )
         out = []
         for pos, (item, score) in enumerate(zip(idx, scores), start=1):
-            movie = self.movie_lookup.get(int(self.dataset.item_ids[item]))
+            movie = self.resolve_info(int(item))
             if movie is None:
                 continue
             out.append(
                 {
                     "rank": pos,
                     **movie,
-                    **self._popularity_stats(int(item)),
+                    **self._stats_for(int(item)),
                     "score": round(float(score), 4),
-                    "predicted_rating": self.predicted_rating(user_id, int(self.dataset.item_ids[item])),
-                    "reasons": self.explain(user_id, item),
+                    "predicted_rating": self.predicted_rating(user_id, self.resolve_id(int(item))),
+                    "reasons": self.explain(user_id, int(item)),
                 }
             )
         return out
 
     def predicted_rating(self, user_id: int, movie_id: int) -> float | None:
-        """对 (user, movie) 的显式评分预测，越界裁剪到 [0.5, 5]。"""
+        """对 (user, movie) 的显式评分预测，越界裁剪到 [0.5, 5]；新片用的是近似 q 向量。"""
         user = self.user_idx(user_id)
-        item = self.item_idx(movie_id)
+        item = self.catalog.position(movie_id)
         if user is None or item is None or self.mf is None:
             return None
-        value = float(self.mf.predict(np.array([user]), np.array([item]))[0])
+        mu = self.mf.baseline.mu
+        if item < self.catalog.n_base:
+            value = float(self.mf.predict(np.array([user]), np.array([item]))[0])
+        else:
+            idx = item - self.catalog.n_base
+            if idx >= len(self.catalog.custom_q):
+                return None
+            value = mu + self.mf.baseline.bu[user] + float(self.catalog.custom_q[idx] @ self.mf.P[user])
         return round(float(np.clip(value, 0.5, 5.0)), 2)
 
     def explain(self, user_id: int, item: int, limit: int = 3) -> list[str]:
@@ -206,11 +297,19 @@ class RecommenderEngine:
         if user is None:
             return []
         reasons: list[str] = []
+        n_base = self.catalog.n_base
         history = self.train_by_user[user]
         liked = history["items"][history["ratings"] >= self.settings.relevance_threshold]
         liked_set = set(int(x) for x in liked.tolist())
         rating_of = dict(zip((int(x) for x in history["items"]), history["ratings"]))
-        if self.item_cf is not None and self.item_cf.sim is not None and liked_set:
+        if item >= n_base:
+            reasons.append("你录入的新片：无共现数据，按内容相似度近似召回")
+        if (
+            self.item_cf is not None
+            and self.item_cf.sim is not None
+            and liked_set
+            and item < n_base
+        ):
             row = self.item_cf.sim.getrow(int(item))
             # 按相似度降序取证据，而不是按索引顺序随便挑两个邻居
             hits = sorted(
@@ -218,17 +317,16 @@ class RecommenderEngine:
                 reverse=True,
             )[:2]
             for _, h in hits:
-                reasons.append(f"你看过的《{self._title(int(self.dataset.item_ids[h]))}》({rating_of[h]:.1f}星) 与其高度相关")
+                reasons.append(f"你看过的《{self._title(self.resolve_id(h))}》({rating_of[h]:.1f}星) 与其高度相关")
         if self.content is not None and liked_set:
             nbrs, sims = self.content.similar(int(item), k=self.content.k)
             hit = next(((int(n), float(s)) for n, s in zip(nbrs, sims) if int(n) in liked_set), None)
             if hit:
                 reasons.append(
-                    f"内容特征与《{self._title(int(self.dataset.item_ids[hit[0]]))}》相似({hit[1]:.2f})"
+                    f"内容特征与《{self._title(self.resolve_id(hit[0]))}》相似({hit[1]:.2f})"
                 )
-        genres = self.movie_lookup[int(self.dataset.item_ids[item])]["genres"]
-        top_genres = self.top_genres(user_id, k=3)
-        matched = [g for g in genres if g in top_genres]
+        info = self.resolve_info(int(item)) or {"genres": []}
+        matched = [g for g in info["genres"] if g in self.top_genres(user_id, k=3)]
         if matched:
             reasons.append("命中你偏好的类型: " + " / ".join(matched))
         if not reasons:
@@ -243,14 +341,15 @@ class RecommenderEngine:
         liked = history["items"][history["ratings"] >= self.settings.relevance_threshold]
         counter: dict[str, int] = {}
         for item in liked:
-            for g in self.movie_lookup[int(self.dataset.item_ids[item])]["genres"]:
+            info = self.resolve_info(int(item)) or {"genres": []}
+            for g in info["genres"]:
                 counter[g] = counter.get(g, 0) + 1
         return [g for g, _ in sorted(counter.items(), key=lambda kv: -kv[1])[:k]]
 
     def similar_movies(
         self, movie_id: int, k: int = 10, strategy: str = "content"
     ) -> list[dict]:
-        item = self.item_idx(movie_id)
+        item = self.catalog.position(movie_id)
         if item is None:
             raise KeyError(f"movie {movie_id} 不在目录中")
         if strategy == "content":
@@ -260,6 +359,8 @@ class RecommenderEngine:
         elif strategy == "cf":
             if self.item_cf is None or self.item_cf.sim is None:
                 return []
+            if item >= self.catalog.n_base:
+                return []  # 自定义电影没有共现记录
             row = self.item_cf.sim.getrow(item)
             order = np.argsort(-row.data)[:k]
             idx, sims = row.indices[order], row.data[order]
@@ -267,29 +368,36 @@ class RecommenderEngine:
             raise ValueError("strategy 只能是 content 或 cf")
         out = []
         for n, s in zip(idx, sims):
-            movie = self.movie_lookup.get(int(self.dataset.item_ids[int(n)]))
+            movie = self.resolve_info(int(n))
             if movie is None or not np.isfinite(s):
                 continue
             out.append(
                 {
                     **movie,
-                    **self._popularity_stats(int(n)),
+                    **self._stats_for(int(n)),
                     "similarity": round(float(s), 4),
                 }
             )
         return out[:k]
 
     def search(self, query: str, limit: int = 10) -> list[dict]:
+        """跨「内置目录 + 用户录入目录」的标题子串检索。"""
         text = str(query).strip().lower()
         if not text:
             return []
         titles = self.dataset.movies["title"].astype(str)
         contains = titles.str.contains(re.escape(text), case=False, regex=True)
-        rows = self.dataset.movies.loc[contains].head(limit)
-        return [
-            self.movie_lookup[int(m)] | {"exact": titles.iloc[pos].lower() == text}
-            for pos, m in zip(rows.index, rows["movieId"])
-        ]
+        rows = self.dataset.movies.loc[contains]
+        out = []
+        for pos, m in zip(rows.index, rows["movieId"]):
+            info = self.movie_lookup.get(int(m))
+            if info:
+                out.append(dict(info, exact=titles.iloc[pos].lower() == text, cold_start=False))
+        for mid, info in self.catalog.custom_info.items():
+            if text in str(info["title"]).lower():
+                out.append(dict(info, exact=str(info["title"]).lower() == text, cold_start=True))
+        out.sort(key=lambda d: (not d["exact"], d["title"]))
+        return out[:limit]
 
     def user_profile(self, user_id: int) -> dict:
         user = self.user_idx(user_id)

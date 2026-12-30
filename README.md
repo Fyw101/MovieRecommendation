@@ -20,7 +20,8 @@
 | **融合有依据** | 四路分数先各自在候选集内做 **z-score 标准化**再加权，避免 MF 的绝对量级吞掉内容信号；权重是网格搜出来的（`--tune-weights`），不是拍脑袋 |
 | **冷启动有兜底** | 无 ≥4 星历史的用户退化为「正残差投票」；完全无历史退化为热度榜；无标签电影退化为纯类型相似——都不会抛异常 |
 | **可解释** | 每条推荐返回 `reasons`：Item-CF 邻居（含你给的星级）、内容近邻（含相似度）、命中的偏好类型 |
-| **CI 可复现** | 72 个单元测试**全部基于合成数据**，不需要下载数据集即可跑 CI；另有一个端到端训练冒烟流水线，把指标写进 Actions Summary |
+| **能接受你自己的输入** | 录入电影、填写属性与片单都能立刻生效——新用户用 **fold-in 解 `pᵤ`**（不重训），新电影用内容近邻近似 `qᵢ`，并显式区分「模型推不动」与「产品给保量位」 |
+| **CI 可复现** | 110 个单元测试**全部基于合成数据**，不需要下载数据集即可跑 CI；另有一个端到端训练冒烟流水线，把指标写进 Actions Summary |
 
 ---
 
@@ -28,10 +29,11 @@
 
 ```bash
 # 1) 安装（Python 3.10+，本地验证于 3.12）
-pip install -r requirements.txt
+pip install -e ".[dev]"
 
-# 2) 下载数据（约 1 MB，免 API key）
-python scripts/fetch_data.py
+# 2) 下载数据
+python scripts/fetch_data.py --all      # ml-latest-small(1MB, 主数据集) + ml-1m(6MB, 人群先验用)
+                                        # 只下主数据集也行，人群属性会自动降级为不参与打分
 
 # 3) 训练 + 离线评估 + 融合权重搜索，产物写入 artifacts/
 python -m movierec.train --tune-weights
@@ -58,15 +60,19 @@ MovieRecommendation/
 │   ├── config.py          # 路径与默认超参（frozen dataclass）
 │   ├── dataset.py         # 加载/标题年份解析/user-item 索引/时间序切分
 │   ├── collaborative.py   # GlobalMean、Baseline(mu+bu+bi)、BiasedMF(ALS)、ItemCF
-│   ├── content.py         # 类型 one-hot(稀有降权) + 标签 TF-IDF → 分块 top-k 近邻
+│   ├── content.py         # 类型 one-hot(稀有降权) + 标签 TF-IDF + 年代 → 分块 top-k 近邻
 │   ├── hybrid.py          # RecommenderEngine：四路 z-score 融合 + 解释 + 冷启动兜底
+│   ├── store.py           # SQLite：自定义电影、访客档案与评分
+│   ├── catalog.py         # ExtendedCatalog：把用户录入的电影并入候选集（增量近邻）
+│   ├── demographics.py    # ml-1m 人群→类型偏好先验（三层 backoff + 经验贝叶斯收缩）
+│   ├── onboarding.py      # GuestRecommender：新用户 fold-in 折算 p_u + 先验路 + 保量位
 │   ├── evaluate.py        # RMSE/MAE + P@K/R@K/NDCG@K/MAP@K/coverage/novelty
-│   ├── train.py           # 训练入口（--tune 网格搜 MF 超参，--tune-weights 搜融合权重）
+│   ├── train.py           # 训练入口（--tune 超参，--tune-weights 权重，构建人群先验表）
 │   └── api.py             # FastAPI 服务 + 静态前端挂载
 ├── static/                # index.html / app.js / styles.css，原生实现无构建步骤
-├── tests/                 # 合成数据 fixture，覆盖数据层/模型层/引擎/指标/接口
+├── tests/                 # 合成数据 fixture，覆盖数据/模型/引擎/指标/存储/目录/接口
 ├── notebooks/             # eda_and_analysis.ipynb：稀疏度、长尾、偏置来源、邻居抽检
-├── scripts/fetch_data.py  # 可复现的数据下载
+├── scripts/fetch_data.py  # 可复现的数据下载（--all 连 ml-1m 一起下）
 ├── .github/workflows/ci.yml
 └── data/raw/              # 数据集（.gitignore，不入库）
 ```
@@ -81,7 +87,7 @@ flowchart LR
     B --> C0["Baseline 预测<br/>mu + bu + bi（带收缩）"]
     C0 --> C1["BiasedMF (ALS)<br/>显式评分预测"]
     C0 --> C2["ItemCF<br/>残差余弦 top-k 邻居"]
-    B --> C3["Content<br/>类型 one-hot + 标签 TF-IDF"]
+    B --> C3["Content<br/>类型 one-hot + 标签 TF-IDF + 年代"]
     C1 --> D["hybrid.py<br/>候选集内 z-score → 加权融合"]
     C2 --> D
     C3 --> D
@@ -89,6 +95,15 @@ flowchart LR
     D --> E["evaluate.py<br/>P/R/NDCG/MAP/coverage/novelty"]
     D --> F["api.py FastAPI"]
     F --> G["static/ 前端"]
+
+    H["SQLite: 用户录入的电影 / 访客属性 / 片单"] --> I["catalog.py<br/>扩展候选集 + 增量近邻"]
+    H --> J["onboarding.py<br/>fold-in 解 p_u"]
+    C3 --> I
+    C2 --> J
+    C1 --> J
+    K["ml-1m 人群先验<br/>demographics.py"] --> J
+    I --> D
+    J --> F
 ```
 
 ### 4.1 数据与切分
@@ -159,8 +174,17 @@ flowchart LR
 | `GET` | `/api/users/{id}/profile` | 看过数量、平均分、偏好类型、高分片单 |
 | `GET` | `/api/users/{id}/rating?movie_id=` | 预测评分 vs 真实评分 |
 | `GET` | `/api/movies/{id}/similar?k=10&strategy=content\|cf` | 相似电影（内容 / 共现两种口径） |
-| `GET` | `/api/search?q=&limit=` | 标题子串检索 |
-| `GET` | `/api/movies/{id}` | 电影元信息 |
+| `GET` | `/api/search?q=&limit=` | 标题子串检索（跨内置目录 + 自定义电影） |
+| `GET` | `/api/movies/{id}` | 电影元信息（内置或自定义） |
+| `POST` | `/api/movies` | 录入自定义电影：`{title, year, genres, tags}`，返回分配的 `movie_id` |
+| `GET` | `/api/custom-movies` | 已录入的自定义电影 |
+| `DELETE` | `/api/movies/{id}` | 删除自定义电影（同时回收候选集） |
+| `POST` | `/api/visitors` | 创建访客：`{gender, age_bucket, education, favorite_genres, ratings[]}` |
+| `POST` | `/api/visitors/{id}/ratings` | 追加评分（upsert，同一部不会重复计） |
+| `GET` | `/api/visitors/{id}` | 访客档案 + fold-in 支持数 + 命中的人群格子 |
+| `GET` | `/api/visitors/{id}/recommendations?k=10&use_demographics=true&cold_start_slots=0` | 新用户推荐，可关先验、可给新片保量位 |
+| `GET` | `/api/demographics/options` | 前端表单选项 + 先验是否可用 + 代理变量说明 |
+| `GET` | `/api/catalog` | 当前候选集规模（内置 / 自定义 / 总计）与库内统计 |
 
 ```bash
 curl "http://127.0.0.1:8000/api/users/42/recommendations?k=3"
@@ -194,7 +218,61 @@ curl "http://127.0.0.1:8000/api/users/42/recommendations?k=3"
 
 ---
 
-## 7. 前端
+## 7. 自定义用户与电影（不重训也能用）
+
+页面上可以直接玩两件事：**录入一部自己的电影**、**用一个全新用户的属性和片单要推荐**。
+
+### 7.1 新用户：fold-in 而不是重训
+
+固定训练好的物品矩阵 `Q`，对这个用户的评分显式解一次岭回归：
+
+```
+min_p  Σ_(i∈他的片单) (r_ui − μ − b_u − b_i − p·q_i)² + λ‖p‖²
+```
+
+即 ALS 里「只更新一行」，交替更新 `b_u` 与 `p` 四次即可收敛。因此新用户体验与老用户走同一套 MF 打分逻辑；测试 `test_fold_in_recovers_trained_user_vector` 会拿某个训练用户自己的评分做 fold-in，断言得到的向量与 ALS 学出来那一行的**余弦相似度 > 0.6**。
+
+### 7.2 人群先验：为什么需要 ml-1m
+
+主数据集 `ml-latest-small` **不包含任何人口属性**，只用它学不出「什么人群偏好什么类型」，年龄/性别就退化成人工规则。所以额外借一份 `ml-1m`（两个子集**共享同一套 movieId**）统计人群→类型的 log-lift：
+
+```
+lift(g|group) = log( share(group 的评分中类型 g 的占比) / share(全局占比) ) × n/(n+30)
+```
+
+- 乘 `n/(n+30)` 是经验贝叶斯式收缩，样本少的组自动往「无偏好」拉；
+- 查询时三层 **backoff**：`(gender, age, edu)` → `(gender, age)` → `(age)` → 全局，样本不足 25 人不上跳；
+- 产出一张 78 格 / 18 类型的表（`artifacts/demographics.json`，构建一次约 20 秒，之后毫秒级加载）。
+
+**诚实边界**：ml-1m 也没有 `education` 字段，学历是用职业做的**代理变量**（其中 code 4 本身就是 "college/grad student"）。接口 `/api/demographics/options` 与 README 都明确标注，不声称是从学历学出来的。
+
+实测（同一片单、同一候选集，只换属性）：18-24 女性研究生与 56 岁以上男性给出的列表顺序不同；把 `use_demographics=false` 关掉后，同属性用户的列表也会变化——这两条对比都在测试里断言过。
+
+### 7.3 新电影：能进候选集，但要认清它缺什么
+
+| 打分路 | 自定义电影能拿到分数吗 | 原因 |
+| --- | --- | --- |
+| 内容相似 | ✅ 精确 | 类型/年代/标签都在你的输入里 |
+| MF 预测 | ⚠️ 近似 | 用内容近邻的物品向量加权折叠出一个 `q`，并乘 0.5 收缩——是 cold-start 近似，不是学出来的 |
+| ItemCF | ❌ 恒为 0 | 没有任何共现记录 |
+| 热度 | ❌ 恒为 0 | 没人评过 |
+
+因为四路里只有两路有信号，纯模型分数下新片会排在**中游偏后**（合成数据实测：内容完全一致的克隆片排第 43/60）。我没有偷偷给它加权，而是做成了显式的**新片保量位** `cold_start_slots`：
+
+```bash
+curl "http://127.0.0.1:8000/api/visitors/1/recommendations?k=8&cold_start_slots=1"
+```
+
+保证本页内至少 1 个名额给新内容，从榜尾挤掉普通结果——这是工业界对新内容的常规做法（探索流量/扶持位），把它建模化反而会掩盖「模型确实推不动零交互物品」这个事实。测试 `test_new_movie_needs_exploration_boost` 同时断言「不给配额时它排得靠后」和「给了配额就一定出现」，把模型行为和产品决策分开验证。
+
+### 7.4 存储与实现位置
+
+- SQLite 落在 `data/app.db`（已 gitignore），表结构见 [store.py](src/movierec/store.py)：`custom_movies / visitors / visitor_ratings`；
+- 自定义电影 ID 从 `1_000_001` 起编号，与 MovieLens 的 `movieId`（最大 49530）永不冲突；
+- 录入新片时**不重算 n×n 相似度矩阵**：`ContentModel.add_items()` 只算新列并把每个老物品的邻居表做 top-k 合并，`O(n·k)`，实测加一部片 < 100ms；
+- 前端「录入我的电影」「新用户模拟」两个面板，人群属性、片单、保量位、先验开关都可交互，`visitorMeta` 会回显这次用的哪个格子、支持人数多少、top 偏好类型。
+
+## 8. 前端
 
 `static/` 下三个文件，原生 HTML/CSS/JS，**没有构建步骤、没有外部依赖、不请求 CDN**。
 
@@ -206,10 +284,10 @@ curl "http://127.0.0.1:8000/api/users/42/recommendations?k=3"
 
 ---
 
-## 8. 测试与 CI
+## 9. 测试与 CI
 
 ```text
-72 passed in ~1s  ·  tests/conftest.py 构造 50×60 的合成数据集（带真实的类型偏好与用户偏置信号）
+110 passed in ~5s  ·  tests/conftest.py 构造 50×60 的合成数据集（带真实的类型偏好与用户偏置信号）
 ```
 
 覆盖点（节选）：
@@ -218,32 +296,39 @@ curl "http://127.0.0.1:8000/api/users/42/recommendations?k=3"
 - 模型层：Baseline 能否还原植入的 `b_u/b_i`（相关系数 > 0.9）、ALS 是否优于 Baseline、Item-CF 孪生物品能否成为邻居而反向偏好物品必须被排除、`_topk_per_row` 的 self 剔除与正数过滤；
 - 指标层：用 FakeEngine 手算 P@K / NDCG@K / MAP@K（命中在第 1 位与第 2 位的差别）、`rating ≥ threshold` 过滤、coverage 定义；
 - 引擎层：`exclude_seen` 生效、结果确定性、常数列 z-score 安全、冷启动用户退化为热度榜、未知策略报错；
-- 接口层：五种策略都能出结果、`404/422/503` 三类错误、OpenAPI 路由齐全、静态页可访问。
+- 存储层：自定义 ID 不与 MovieLens 冲突、评分 upsert 不重复、跨连接持久化、删除访客级联清评分；
+- 目录扩展层：新片进入候选集、内容近邻可查、CF 口径对新片返回空、删除后索引完整回滚、`sync()` 幂等；
+- 新用户层：fold-in 向量与 ALS 训练行的余弦 > 0.6、无片单也能出结果、人群属性/先验开关会改变排序、格子样本不足时按 backoff 上跳；
+- 接口层：五种策略都能出结果、`404/422/503` 三类错误、OpenAPI 路由齐全、静态页可访问、访客全流程。
 
-CI（`.github/workflows/ci.yml`）两个 job：`test`（Python 3.10 / 3.11 矩阵，**无需数据集**）与 `train`（下载数据 → 训练 → 把指标表写进 Actions Summary）。
+CI（`.github/workflows/ci.yml`）两个 job：`test`（Python 3.10 / 3.11 矩阵，**无需任何数据集**）与 `train`（下载数据 → 训练 → 把指标表写进 Actions Summary）。
 
 ---
 
-## 9. 已知局限
+## 10. 已知局限
 
 - **只用显式评分做排序信号**：`rating ≥ 4` 当隐式正反馈，未把评分时间衰减纳入，近期偏好被历史淹没；
 - **融合权重是全局一套**：对不同活跃度的用户用同一组权重，重度用户其实更该信 ItemCF；
 - **没有向量召回与负采样**：ALS 只拟合观测到的评分，未做 BPR / 隐式 ALS，排序指标天花板受限；
 - **推理是单机全库排序**：每次 `rank()` 对 9,742 个物品打分（本机实测 `k=20` 端到端约 33 ms），没有做倒排裁剪或近似最近邻，QPS 上不去；
-- **数据集本身有选择偏差**：MovieLens 只包含用户主动评分的电影，NDCG 数值不能与全曝光日志场景的线上指标比较。
+- **数据集本身有选择偏差**：MovieLens 只包含用户主动评分的电影，NDCG 数值不能与全曝光日志场景的线上指标比较；
+- **人群先验是「旁路」不是「特征交叉」**：它只在类型维度上抬降分数，无法表达「这个年龄段的这个人偏好这位导演」这种交叉；且**学历是职业代理变量**，ml-1m 没有真实 education 字段；
+- **新电影不进训练矩阵**：`q_i` 由内容近邻折叠近似、ItemCF 分数恒为 0，要靠保量位才能在首页露出，真实上线需要增量训练或双塔泛化；
+- **单机 SQLite**：`data/app.db` 没有并发写入设计与用户鉴权，自定义电影是全局共享的（任何人录入都会进所有人的候选集），多人场景需要加归属字段与隔离。
 
-## 10. 后续计划
+## 11. 后续计划
 
 - [ ] 加入隐式 ALS / BPR 负采样，对比显式 MF 的 NDCG 提升幅度
+- [ ] 双塔（PyTorch）+ Faiss ANN 召回，报告 recall@100 与延迟对照
 - [ ] 融合层改为 Learning-to-Rank（用离线指标当标签学权重），替代手动网格
 - [ ] 按用户活跃度分层的权重策略 + 时间衰减因子
-- [ ] ANN 召回（Faiss/hnswlib）+ Redis 缓存，把单请求延迟压到 10 ms 内
+- [ ] 新用户 onboarding 冷启动：先选 5 部片再进入推荐，并把属性从旁路升级为特征交叉
 - [ ] 线上协议：留出一段时间窗做「模拟上线」评估，报告位置偏差与新颖度权衡
 
 ---
 
-## 11. 环境与许可
+## 12. 环境与许可
 
 - 本地验证：Python 3.12.4 / numpy 1.26 / pandas 2.2 / scipy 1.13 / scikit-learn 1.4 / FastAPI 0.135，`requirements.txt` 记录实际验证过的最低版本。
-- 数据：[MovieLens ml-latest-small](https://grouplens.org/datasets/movielens/latest/)（GroupLens Research，研究用途许可）。数据集与训练产物均不入仓库，`data/raw/`、`artifacts/` 已在 `.gitignore` 中。
+- 数据：[MovieLens ml-latest-small](https://grouplens.org/datasets/movielens/latest/)（主数据集）+ [ml-1m](https://grouplens.org/datasets/movielens/1m/)（仅用于人群属性先验），均由 GroupLens Research 提供，限非商业研究用途。数据集、训练产物与 `data/app.db` 均不入仓库。
 - 本项目为学习/作品集用途，代码 MIT 许可。

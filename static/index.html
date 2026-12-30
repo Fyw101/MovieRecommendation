@@ -58,10 +58,59 @@
       <div class="meta" id="simMeta"></div>
       <div class="grid" id="simGrid"><p class="empty">输入电影标题查看相似片单</p></div>
     </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>录入我的电影</h2>
+        <div class="meta" id="catalogMeta"></div>
+      </div>
+      <form id="movieForm" class="form" autocomplete="off">
+        <input id="mvTitle" class="grow" placeholder="电影标题 *" maxlength="140" required />
+        <input id="mvYear" type="number" min="1880" max="2100" placeholder="年份" />
+        <input id="mvTags" class="grow" placeholder="标签（空格分隔，帮助冷启动匹配）" maxlength="600" />
+        <button class="ghost primary" type="submit">加入片库</button>
+      </form>
+      <div class="chips" id="genrePicker"></div>
+      <div class="meta" id="movieMsg"></div>
+      <div class="grid compact" id="customGrid"><p class="empty">还没有自定义电影</p></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>新用户模拟</h2>
+        <div class="meta">输入自己的属性与片单，走 fold-in 折算用户向量，不需要重新训练</div>
+      </div>
+      <div class="form">
+        <label>性别 <select id="gender"></select></label>
+        <label>年龄段 <select id="age"></select></label>
+        <label>学历 <select id="education"></select></label>
+        <label class="check"><input type="checkbox" id="useDemo" checked /> 使用人群先验</label>
+        <label>新片保量位 <span id="slotsVal">0</span>
+          <input type="range" id="slots" min="0" max="3" step="1" value="0" />
+        </label>
+      </div>
+      <div class="chips" id="genrePrefPicker"></div>
+      <div class="subhead">我的片单</div>
+      <div class="form">
+        <input id="seedSearch" class="search grow" list="seedList" placeholder="搜索片名（可输入自定义电影标题）" />
+        <datalist id="seedList"></datalist>
+        <select id="seedRating">
+          <option value="5">5 分</option><option value="4.5">4.5 分</option>
+          <option value="4">4 分</option><option value="3">一般</option>
+          <option value="1">不喜欢</option>
+        </select>
+        <button id="addSeed" class="ghost" type="button">添加</button>
+        <button id="genRec" class="ghost primary" type="button">生成推荐</button>
+      </div>
+      <div class="chips" id="seedChips"><span class="empty-hint">片单为空时只会用到属性与类型偏好</span></div>
+      <div class="meta" id="visitorMeta"></div>
+      <div class="grid" id="guestGrid"><p class="empty">添加几部片子后点「生成推荐」</p></div>
+    </section>
   </main>
 
   <footer>
     <span>数据: GroupLens MovieLens ml-latest-small (100,836 ratings / 610 users)</span>
+    <span>人群先验: ml-1m 的 age/gender/occupation（学历为职业代理）</span>
     <a href="/docs" target="_blank">API 文档</a>
     <a href="/api/metrics" target="_blank">离线评估指标</a>
   </footer>

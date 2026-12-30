@@ -11,6 +11,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = PROJECT_ROOT / "data" / "raw" / "ml-latest-small"
+    # ml-1m 只用来统计「人群 -> 类型偏好」先验（movieId 与主数据集通用），不参与模型训练
+    ml1m_dir: Path = PROJECT_ROOT / "data" / "raw" / "ml-1m"
+    db_path: Path = PROJECT_ROOT / "data" / "app.db"
     artifact_dir: Path = PROJECT_ROOT / "artifacts"
     static_dir: Path = PROJECT_ROOT / "static"
     model_file: str = "model.joblib"

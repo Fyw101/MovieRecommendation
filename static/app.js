@@ -179,6 +179,240 @@ function bindPills(containerId, dataKey, onPick) {
   });
 }
 
+/* ---------------------------------------------------- 自定义电影 & 新用户模拟 */
+
+const guest = { seeds: [], genrePrefs: new Set(), customGenres: new Set(), visitorId: null, options: null };
+
+function chip(label, onClick, active) {
+  const node = el("button", "chip" + (active ? " selected" : ""), label);
+  node.type = "button";
+  if (onClick) node.addEventListener("click", onClick);
+  return node;
+}
+
+async function loadOptions() {
+  const opts = await getJSON("/api/demographics/options");
+  guest.options = opts;
+
+  const gender = $("gender"), age = $("age"), edu = $("education");
+  gender.innerHTML = "";
+  age.innerHTML = "";
+  edu.innerHTML = "";
+  // 占位项必须显式给 value=""，否则 select.value 会回落到中文文案
+  const blank = () => {
+    const o = el("option", null, "不填");
+    o.value = "";
+    return o;
+  };
+  gender.appendChild(blank());
+  age.appendChild(blank());
+  edu.appendChild(blank());
+  opts.genders.forEach((g) => {
+    const o = el("option", null, g === "F" ? "F（女）" : "M（男）");
+    o.value = g;
+    gender.appendChild(o);
+  });
+  opts.age_buckets.forEach((b) => {
+    const o = el("option", null, b.label);
+    o.value = b.code;
+    age.appendChild(o);
+  });
+  opts.educations.forEach((e) => {
+    const o = el("option", null, e.label);
+    o.value = e.code;
+    edu.appendChild(o);
+  });
+
+  const picker = $("genrePicker"), pref = $("genrePrefPicker");
+  picker.innerHTML = "";
+  pref.innerHTML = "";
+  picker.appendChild(el("span", "empty-hint", "给新片选类型："));
+  pref.appendChild(el("span", "empty-hint", "我偏好的类型："));
+  opts.genres.forEach((g) => {
+    picker.appendChild(chip(g, () => {
+      guest.customGenres.has(g) ? guest.customGenres.delete(g) : guest.customGenres.add(g);
+      picker.querySelectorAll(".chip").forEach((c) => {
+        if (c.textContent === g) c.classList.toggle("selected", guest.customGenres.has(g));
+      });
+    }));
+    pref.appendChild(chip(g, () => {
+      guest.genrePrefs.has(g) ? guest.genrePrefs.delete(g) : guest.genrePrefs.add(g);
+      pref.querySelectorAll(".chip").forEach((c) => {
+        if (c.textContent === g) c.classList.toggle("selected", guest.genrePrefs.has(g));
+      });
+    }));
+  });
+  return opts;
+}
+
+async function refreshCatalog() {
+  const [catalog, movies] = await Promise.all([
+    getJSON("/api/catalog"),
+    getJSON("/api/custom-movies?limit=24"),
+  ]);
+  $("catalogMeta").innerHTML = "";
+  $("catalogMeta").appendChild(el("span", null, `候选集 ${catalog.searchable} 部 · 内置 `));
+  $("catalogMeta").appendChild(el("b", null, catalog.n_base));
+  $("catalogMeta").appendChild(el("span", null, ` · 我录入的 `));
+  $("catalogMeta").appendChild(el("b", null, catalog.n_custom));
+
+  const grid = $("customGrid");
+  grid.innerHTML = "";
+  if (!movies.length) return grid.appendChild(el("p", "empty", "还没有自定义电影"));
+  movies.forEach((m) => {
+    const card = movieCard(m, 1, { strength: 0.35 });
+    card.querySelector(".rank").textContent = "新";
+    const del = el("button", "ghost tiny", "删除");
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      await postJSON(`/api/movies/${m.movie_id}`, null, "DELETE");
+      await refreshCatalog();
+    });
+    card.appendChild(del);
+    grid.appendChild(card);
+  });
+}
+
+async function submitMovie(event) {
+  event.preventDefault();
+  const title = $("mvTitle").value.trim();
+  const msg = $("movieMsg");
+  msg.textContent = "";
+  if (!title) return;
+  const yearRaw = $("mvYear").value.trim();
+  try {
+    const res = await postJSON("/api/movies", {
+      title,
+      year: yearRaw ? parseInt(yearRaw, 10) : null,
+      genres: [...guest.customGenres],
+      tags: $("mvTags").value.trim(),
+    });
+    msg.textContent = `已加入片库，movie_id=${res.movie_id}（冷启动：只有内容特征可用）`;
+    $("mvTitle").value = "";
+    $("mvTags").value = "";
+    await refreshCatalog();
+  } catch (err) {
+    msg.textContent = "录入失败: " + err.message;
+  }
+}
+
+let seedTimer;
+async function onSeedInput() {
+  const q = $("seedSearch").value.trim();
+  clearTimeout(seedTimer);
+  if (q.length < 2) return;
+  seedTimer = setTimeout(async () => {
+    const items = await getJSON(`/api/search?q=${encodeURIComponent(q)}&limit=10`);
+    guest.searchHits = items;
+    const list = $("seedList");
+    list.innerHTML = "";
+    items.forEach((m) => {
+      const opt = el("option");
+      opt.value = m.title;
+      list.appendChild(opt);
+    });
+  }, 250);
+}
+
+async function addSeed() {
+  const title = $("seedSearch").value.trim().toLowerCase();
+  const hits = guest.searchHits || [];
+  const match = hits.find((m) => m.title.toLowerCase() === title) || hits[0];
+  if (!match) return flashVisitor("没找到这部电影，先搜索选一个片名");
+  const rating = parseFloat($("seedRating").value);
+  guest.seeds = guest.seeds.filter((s) => s.movie_id !== match.movie_id);
+  guest.seeds.push({ movie_id: match.movie_id, title: match.title, rating, cold_start: match.cold_start });
+  renderSeeds();
+  $("seedSearch").value = "";
+}
+
+function renderSeeds() {
+  const box = $("seedChips");
+  box.innerHTML = "";
+  if (!guest.seeds.length) {
+    box.appendChild(el("span", "empty-hint", "片单为空时只会用到属性与类型偏好"));
+    return;
+  }
+  guest.seeds.forEach((s) => {
+    box.appendChild(
+      chip(`${s.title} · ${s.rating}`, () => {
+        guest.seeds = guest.seeds.filter((x) => x !== s);
+        renderSeeds();
+      }, true)
+    );
+  });
+}
+
+function flashVisitor(text) {
+  $("visitorMeta").textContent = text;
+}
+
+async function generateGuest() {
+  flashVisitor("计算中…");
+  $("guestGrid").innerHTML = "";
+  $("guestGrid").appendChild(el("p", "empty", "正在折算用户向量…"));
+  try {
+    const visitor = await postJSON("/api/visitors", {
+      name: "web-session",
+      gender: $("gender").value || null,
+      age_bucket: $("age").value || null,
+      education: $("education").value || null,
+      favorite_genres: [...guest.genrePrefs],
+      ratings: guest.seeds.map((s) => ({ movie_id: s.movie_id, rating: s.rating })),
+    });
+    guest.visitorId = visitor.visitor_id;
+    const slots = parseInt($("slots").value, 10);
+    const params = new URLSearchParams({
+      k: 12,
+      use_demographics: String($("useDemo").checked),
+      cold_start_slots: String(slots),
+    });
+    const recs = await getJSON(`/api/visitors/${visitor.visitor_id}/recommendations?${params}`);
+    const grid = $("guestGrid");
+    grid.innerHTML = "";
+    const strengths = strengthList(recs.map((r) => r.score));
+    recs.forEach((r, i) => grid.appendChild(movieCard(r, r.rank, { strength: strengths[i], reasons: r.reasons })));
+
+    const meta = $("visitorMeta");
+    meta.innerHTML = "";
+    const group = visitor.demographic_group || {};
+    meta.appendChild(el("span", null, `visitor #${visitor.visitor_id} · fold-in 用了 `));
+    meta.appendChild(el("b", null, visitor.fold_in_support));
+    meta.appendChild(el("span", null, ` 条评分 · 人群组 `));
+    meta.appendChild(el("b", null, group.group_key || "未使用"));
+    if (group.group_support) {
+      meta.appendChild(el("span", null, `（n=${group.group_support}，粒度 ${group.granularity}）`));
+    }
+    if (group.top_positive && group.top_positive.length) {
+      meta.appendChild(el("span", null, " 偏爱 "));
+      group.top_positive.forEach((p) => meta.appendChild(el("span", "chip", `${p.genre} +${p.lift}`)));
+    }
+    if (!visitor.prior_available) {
+      meta.appendChild(el("span", "empty-hint", " · 未加载 ml-1m 先验，人群属性不参与打分"));
+    }
+  } catch (err) {
+    flashVisitor("生成失败: " + err.message);
+    renderEmpty($("guestGrid"), err.message, true);
+  }
+}
+
+async function postJSON(url, body, method) {
+  const res = await fetch(url, {
+    method: method || (body === null ? "DELETE" : "POST"),
+    headers: body === null ? {} : { "Content-Type": "application/json" },
+    body: body === null ? null : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const payload = await res.json();
+      detail = typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail);
+    } catch (_) { /* 无 JSON 错误体 */ }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 async function boot() {
   bindPills("strategyPills", "strategy", (s) => { state.strategy = s; loadRecommendations(); });
   bindPills("simPills", "mode", (m) => { state.simMode = m; if (state.movie) loadSimilar(state.movie); });
@@ -200,6 +434,12 @@ async function boot() {
   $("topK").addEventListener("change", loadRecommendations);
   $("movieSearch").addEventListener("input", onSearchInput);
 
+  $("movieForm").addEventListener("submit", submitMovie);
+  $("addSeed").addEventListener("click", addSeed);
+  $("genRec").addEventListener("click", generateGuest);
+  $("seedSearch").addEventListener("input", onSeedInput);
+  $("slots").addEventListener("input", () => { $("slotsVal").textContent = $("slots").value; });
+
   try {
     const health = await getJSON("/health");
     const status = $("status");
@@ -213,6 +453,12 @@ async function boot() {
     $("status").classList.add("err");
   }
   await loadRecommendations();
+  try {
+    await loadOptions();
+    await refreshCatalog();
+  } catch (err) {
+    $("catalogMeta").textContent = "自定义目录不可用: " + err.message;
+  }
 }
 
 boot();
