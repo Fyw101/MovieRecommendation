@@ -172,7 +172,7 @@ def main(argv=None) -> int:
 
     tune_report = None
     if args.tune:
-        print("[2/4] MF 超参搜索")
+        print("[1.5/4] MF 超参搜索")
         tune_report = tune_factors(dataset, train, test, settings,
                                    grid=[(16, 4.0), (32, 6.0), (48, 8.0), (64, 10.0)])
         args.factors, args.reg = tune_report["best"]["factors"], tune_report["best"]["reg"]
