@@ -109,7 +109,30 @@ def test_scores_are_extended_for_every_strategy(live):
         assert idx.max() < live.catalog.n_total
 
 
-def test_removing_movie_restores_state(live):
+def test_removing_one_movie_keeps_the_others(live):
+    """回归：删除时必须把剩下的自定义电影重新挂回目录，不能一起清掉。"""
+    from movierec.store import Store
+
+    first = live.catalog.replace(
+        [
+            {"movie_id": 1_000_101, "title": "Alpha", "year": 2000, "genres": ["Drama"], "tags": ""},
+            {"movie_id": 1_000_102, "title": "Beta", "year": 2001, "genres": ["Comedy"], "tags": ""},
+        ]
+    )
+    assert sorted(first["added"]) == [1_000_101, 1_000_102]
+    assert live.catalog.n_custom == 2
+
+    second = live.catalog.replace(
+        [{"movie_id": 1_000_102, "title": "Beta", "year": 2001, "genres": ["Comedy"], "tags": ""}]
+    )
+    assert second["removed"] == [1_000_101]
+    assert live.catalog.n_custom == 1, "剩余的自定义电影应仍在候选集里"
+    assert live.catalog.position(1_000_102) == live.catalog.n_base
+    assert [h["movie_id"] for h in live.search("Beta")] == [1_000_102]
+    assert live.search("Alpha") == []
+
+
+def test_removing_all_movies_restores_state(live):
     _add(live, title="Temp", genres=("War",))
     assert live.catalog.n_total == live.dataset.n_items + 1
     live.catalog.replace([])
@@ -118,6 +141,22 @@ def test_removing_movie_restores_state(live):
     assert live.search("Temp") == []
     # 内容索引也回到初始规模
     assert live.content.features.shape[0] == live.dataset.n_items
+
+
+def test_catalog_and_store_stay_consistent(live, tmp_path):
+    from movierec.store import Store
+
+    store = Store(tmp_path / "consistency.db")
+    a = store.add_movie("Keep A", ["Drama"])
+    b = store.add_movie("Delete B", ["Comedy"])
+    live.catalog.sync(store)
+    assert live.catalog.n_custom == 2
+    store.delete_movie(b)
+    live.catalog.sync(store)
+    assert live.catalog.n_custom == 1
+    assert live.catalog.position(a) == live.catalog.n_base
+    assert live.catalog.position(b) is None
+    assert live.content.features.shape[0] == live.dataset.n_items + 1
 
 
 def test_sync_reads_from_store(live, tmp_path):

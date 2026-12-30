@@ -74,53 +74,64 @@ class ExtendedCatalog:
         return self.replace(movies)
 
     def replace(self, movies: list[dict]) -> dict:
+        wanted = {int(m["movie_id"]) for m in movies}
         known = set(self.custom_ids)
-        incoming = [m for m in movies if int(m["movie_id"]) not in known]
-        removed = sorted(known - {int(m["movie_id"]) for m in movies})
-        if not incoming and not removed:
+        if wanted == known:
             return {"added": [], "removed": [], "n_custom": len(self.custom_ids)}
 
-        if removed:
+        if known - wanted:
+            # 删除无法增量回滚（近邻表是按位置存的下标数组），整体重建后
+            # 必须把剩下的电影全部重新加回来，否则会出现「库里有、目录没有」
             self._reset_to_base()
+            keep = sorted(wanted)
+        else:
+            keep = sorted(wanted - known)
 
-        if incoming:
-            frame = pd.DataFrame(
-                [
-                    {
-                        "movieId": int(m["movie_id"]),
-                        "title": m["title"],
-                        "year": m.get("year"),
-                        "genres": m.get("genres") or [],
-                        "tag_text": m.get("tags") or "",
-                    }
-                    for m in incoming
-                ]
-            )
-            empty_tags = pd.DataFrame(columns=["userId", "movieId", "tag", "timestamp"])
-            added = self.engine.content.add_items(frame, empty_tags, frame["movieId"].to_numpy())
-            base = self.engine
-            for row, movie in zip(frame.itertuples(index=False), incoming):
-                mid = int(movie["movie_id"])
-                self.custom_ids.append(mid)
-                self.custom_info[mid] = {
-                    "movie_id": mid,
-                    "title": movie["title"],
-                    "year": movie.get("year"),
-                    "genres": list(movie.get("genres") or []),
-                    "imdb_id": movie.get("imdb_id"),
-                    "cold_start": True,
-                }
-                pos = base.content.index_of(mid)
-                if pos is None:
-                    continue
-                self.custom_q.append(self._fold_item_vector(pos))
-                self.custom_prior.append(self.genre_vector(movie.get("genres")))
+        if keep:
+            keep_set = set(keep)
+            frames = [m for m in movies if int(m["movie_id"]) in keep_set]
+            self._append(frames)
 
         return {
-            "added": [int(m["movie_id"]) for m in incoming],
-            "removed": removed,
+            "added": keep,
+            "removed": sorted(known - wanted),
             "n_custom": len(self.custom_ids),
         }
+
+    def _append(self, frames: list[dict]) -> None:
+        frame = pd.DataFrame(
+            [
+                {
+                    "movieId": int(m["movie_id"]),
+                    "title": m["title"],
+                    "year": m.get("year"),
+                    "genres": m.get("genres") or [],
+                    "tag_text": m.get("tags") or "",
+                }
+                for m in frames
+            ]
+        )
+        empty_tags = pd.DataFrame(columns=["userId", "movieId", "tag", "timestamp"])
+        added = self.engine.content.add_items(frame, empty_tags, frame["movieId"].to_numpy())
+        base = self.engine
+        for movie in frames:
+            mid = int(movie["movie_id"])
+            if mid not in set(int(x) for x in added):
+                continue
+            self.custom_ids.append(mid)
+            self.custom_info[mid] = {
+                "movie_id": mid,
+                "title": movie["title"],
+                "year": movie.get("year"),
+                "genres": list(movie.get("genres") or []),
+                "imdb_id": movie.get("imdb_id"),
+                "cold_start": True,
+            }
+            pos = base.content.index_of(mid)
+            if pos is None:
+                continue
+            self.custom_q.append(self._fold_item_vector(pos))
+            self.custom_prior.append(self.genre_vector(movie.get("genres")))
 
     def _reset_to_base(self) -> None:
         """删除自定义电影：重建内容索引（低频操作，直接全量重建最省心）。"""
