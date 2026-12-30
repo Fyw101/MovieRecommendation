@@ -1,5 +1,9 @@
 # 电影推荐系统 · MovieLens Hybrid Recommender
 
+[![CI](https://github.com/Fyw101/MovieRecommendation/actions/workflows/ci.yml/badge.svg)](https://github.com/Fyw101/MovieRecommendation/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
+![License](https://img.shields.io/badge/license-MIT-orange)
+
 基于 **MovieLens ml-latest-small** 的混合电影推荐系统：手写带偏置的矩阵分解（ALS）与 Item-CF，叠加类型/标签内容相似度做融合排序，配完整的离线评估协议、FastAPI 服务与零依赖前端。
 
 `协同过滤` · `矩阵分解` · `TF-IDF 内容召回` · `NDCG@10` · `FastAPI` · `pytest` · `GitHub Actions`
